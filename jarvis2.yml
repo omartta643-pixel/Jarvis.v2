@@ -1,0 +1,552 @@
+name: Build Jarvis v2
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v3
+        with: { gradle-version: 8.7 }
+      - name: Generate project
+        run: |
+          mkdir -p jarvis
+          cd jarvis
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "Jarvis"
+          include(":app")
+          EOF
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+          mkdir -p app
+          cat > app/build.gradle.kts <<'EOF'
+          plugins { id("com.android.application"); id("org.jetbrains.kotlin.android") }
+          android {
+              namespace = "com.example.jarvis"
+              compileSdk = 34
+              defaultConfig { applicationId = "com.example.jarvis"; minSdk = 26; targetSdk = 34; versionCode = 1; versionName = "1.0" }
+              compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          EOF
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <queries>
+                  <intent><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent>
+                  <intent><action android:name="android.speech.RecognitionService"/></intent>
+              </queries>
+              <application android:label="Jarvis" android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".JarvisService" android:exported="false" android:foregroundServiceType="microphone"/>
+                  <service android:name=".JarvisAccess" android:exported="false"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter>
+                      <meta-data android:name="android.accessibilityservice" android:resource="@xml/access_config"/>
+                  </service>
+              </application>
+          </manifest>
+          EOF
+          mkdir -p app/src/main/res/xml
+          cat > app/src/main/res/xml/access_config.xml <<'EOF'
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:canRetrieveWindowContent="true"
+              android:canPerformGestures="true"
+              android:accessibilityFlags="flagReportViewIds"
+              android:description="@string/app_desc"
+              android:accessibilityEventTypes="typeWindowStateChanged"/>
+          EOF
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/strings.xml <<'EOF'
+          <resources><string name="app_desc">تسمح لجارفيس بتنفيذ أوامرك الصوتية على الجوال: فتح التطبيقات، الضغط، السحب والتكبير</string></resources>
+          EOF
+          mkdir -p app/src/main/java/com/example/jarvis
+          cat > app/src/main/java/com/example/jarvis/MainActivity.kt <<'EOF'
+          package com.example.jarvis
+
+          import android.Manifest
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import android.widget.Toast
+
+          class MainActivity : Activity() {
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  val l = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(48, 100, 48, 48) }
+                  l.addView(TextView(this).apply { text = "جارفيس 🎙️"; textSize = 28f })
+                  fun btn(t: String, f: () -> Unit) = l.addView(Button(this).apply { text = t; setOnClickListener { f() } })
+                  btn("1) السماح بالميكروفون") {
+                      requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO, "android.permission.POST_NOTIFICATIONS"), 1)
+                  }
+                  btn("2) السماح بالعرض فوق التطبيقات") {
+                      startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                  }
+                  btn("3) تفعيل خدمة الإمكانية (Jarvis)") { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+                  btn("4) شغّل جارفيس") {
+                      val ok = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                      if (ok && Settings.canDrawOverlays(this)) startForegroundService(Intent(this, JarvisService::class.java))
+                      else Toast.makeText(this, "كمّل الخطوتين 1 و 2 أول", Toast.LENGTH_LONG).show()
+                  }
+                  btn("إيقاف") { stopService(Intent(this, JarvisService::class.java)) }
+                  val prefs = getSharedPreferences("p", MODE_PRIVATE)
+                  val wakeBtn = Button(this)
+                  fun refresh() {
+                      wakeBtn.text = if (prefs.getBoolean("wake", true)) "الكلمة السرية «جارفيس»: شغّالة ✅"
+                                     else "الكلمة السرية: مطفية ⚠️ (يسمع كل شي)"
+                  }
+                  wakeBtn.setOnClickListener {
+                      prefs.edit().putBoolean("wake", !prefs.getBoolean("wake", true)).apply()
+                      refresh()
+                  }
+                  refresh()
+                  l.addView(wakeBtn)
+                  btn("قائمة الأوامر") { AlertDialog.Builder(this).setMessage(HELP).setPositiveButton("تمام", null).show() }
+                  setContentView(l)
+              }
+
+              companion object {
+                  const val HELP = """بعد التشغيل بتشوف 🎙️ عائمة على الشاشة (تقدر تسحبها).
+          اضغط عليها مرة: تصير 🔴 ويسمعك بشكل دائم.
+          اضغط عليها مرة ثانية (أو قل «جارفيس اسكت»): يوقف.
+
+          قل «جارفيس» وبعدها الأمر:
+
+          • افتح يوتيوب / واتساب / كروم / الكاميرا ...
+          • افتح الفيديو (أو افتح الأول / الثاني / الثالث)
+          • اضغط على <كلمة مكتوبة على الشاشة>
+          • ابحث عن <كلام> ، ابحث في يوتيوب عن <كلام>
+          • اكتب <كلام> ، ابحث هنا <كلام>
+          • ارجع ، الرئيسية ، التطبيقات الأخيرة
+          • الإشعارات ، الإعدادات السريعة ، لقطة شاشة ، قفل الشاشة
+          • نزّل / اطلع (سكرول) ، التالي / السابق
+          • كبّر / صغّر
+          • ارفع الصوت / خفض الصوت / اكتم الصوت
+          • شغّل الكشاف / طفّي الكشاف
+          • افتح الواي فاي / البلوتوث / السطوع
+          • اتصل <رقم>
+          • كم الساعة"""
+              }
+          }
+          EOF
+          mkdir -p app/src/main/java/com/example/jarvis
+          cat > app/src/main/java/com/example/jarvis/JarvisService.kt <<'EOF'
+          package com.example.jarvis
+
+          import android.app.*
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.graphics.Color
+          import android.graphics.PixelFormat
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import android.speech.RecognitionListener
+          import android.speech.RecognizerIntent
+          import android.speech.SpeechRecognizer
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.WindowManager
+          import android.view.WindowManager.LayoutParams as LP
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import kotlin.math.abs
+
+          class JarvisService : Service() {
+              private lateinit var wm: WindowManager
+              private lateinit var root: LinearLayout
+              private lateinit var label: TextView
+              private lateinit var mic: TextView
+              private lateinit var lp: LP
+              private val h = Handler(Looper.getMainLooper())
+              private var rec: SpeechRecognizer? = null
+              private var active = false
+              private var dx = 0f
+              private var dy = 0f
+              private var sx = 0
+              private var sy = 0
+              private var moved = false
+              private val hide = Runnable { label.visibility = View.GONE }
+              private val restart = Runnable { listenOnce() }
+
+              override fun onBind(i: Intent?): IBinder? = null
+
+              override fun onCreate() {
+                  super.onCreate()
+                  getSystemService(NotificationManager::class.java)
+                      .createNotificationChannel(NotificationChannel("jarvis", "Jarvis", NotificationManager.IMPORTANCE_LOW))
+                  val n = Notification.Builder(this, "jarvis").setContentTitle("جارفيس شغّال 🎙️")
+                      .setSmallIcon(android.R.drawable.ic_btn_speak_now).build()
+                  startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+                  wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                  label = TextView(this).apply {
+                      textSize = 16f
+                      setTextColor(Color.WHITE)
+                      setBackgroundColor(0xCC000000.toInt())
+                      setPadding(24, 12, 24, 12)
+                      visibility = View.GONE
+                  }
+                  mic = TextView(this).apply { text = "🎙️"; textSize = 44f }
+                  root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      gravity = Gravity.CENTER_HORIZONTAL
+                      addView(label)
+                      addView(mic)
+                  }
+                  lp = LP(LP.WRAP_CONTENT, LP.WRAP_CONTENT, LP.TYPE_APPLICATION_OVERLAY,
+                      LP.FLAG_NOT_FOCUSABLE or LP.FLAG_LAYOUT_IN_SCREEN, PixelFormat.TRANSLUCENT)
+                      .apply { gravity = Gravity.TOP or Gravity.START; x = 40; y = 600 }
+                  mic.setOnTouchListener { _, e ->
+                      when (e.action) {
+                          MotionEvent.ACTION_DOWN -> { dx = e.rawX; dy = e.rawY; sx = lp.x; sy = lp.y; moved = false }
+                          MotionEvent.ACTION_MOVE -> {
+                              val mx = (e.rawX - dx).toInt()
+                              val my = (e.rawY - dy).toInt()
+                              if (abs(mx) > 12 || abs(my) > 12) moved = true
+                              if (moved) { lp.x = sx + mx; lp.y = sy + my; wm.updateViewLayout(root, lp) }
+                          }
+                          MotionEvent.ACTION_UP -> { if (!moved) toggleActive() }
+                      }
+                      true
+                  }
+                  wm.addView(root, lp)
+              }
+
+              private fun say(msg: String, ms: Long = 4000) {
+                  label.text = msg
+                  label.visibility = View.VISIBLE
+                  h.removeCallbacks(hide)
+                  h.postDelayed(hide, ms)
+              }
+
+              // ضغطة وحدة: يشتغل الاستماع الدائم. ضغطة ثانية: يوقف.
+              private fun toggleActive() { if (active) stopAll("وقفت الاستماع ⏹️") else startAll() }
+
+              private fun startAll() {
+                  if (!SpeechRecognizer.isRecognitionAvailable(this)) { say("التعرف على الصوت مو متوفر"); return }
+                  active = true
+                  mic.text = "🔴"
+                  val wake = getSharedPreferences("p", MODE_PRIVATE).getBoolean("wake", true)
+                  say(if (wake) "شغّال 👂 قل «جارفيس» وبعدها الأمر" else "شغّال 👂 أسمع كل شي", 6000)
+                  listenOnce()
+              }
+
+              private fun stopAll(msg: String) {
+                  active = false
+                  mic.text = "🎙️"
+                  h.removeCallbacks(restart)
+                  rec?.cancel()
+                  say(msg)
+              }
+
+              private fun scheduleRestart(ms: Long) {
+                  if (!active) return
+                  h.removeCallbacks(restart)
+                  h.postDelayed(restart, ms)
+              }
+
+              private fun listenOnce() {
+                  if (!active) return
+                  rec?.destroy()
+                  rec = SpeechRecognizer.createSpeechRecognizer(this).apply {
+                      setRecognitionListener(object : RecognitionListener {
+                          override fun onReadyForSpeech(p: Bundle?) {}
+                          override fun onBeginningOfSpeech() {}
+                          override fun onRmsChanged(v: Float) {}
+                          override fun onBufferReceived(b: ByteArray?) {}
+                          override fun onEndOfSpeech() {}
+                          override fun onError(e: Int) {
+                              if (!active) return
+                              if (e == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) { stopAll("أعطِ التطبيق إذن الميكروفون"); return }
+                              scheduleRestart(if (e == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 1500 else 400)
+                          }
+                          override fun onResults(r: Bundle?) {
+                              val t = r?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
+                              if (t != null && active) onHeard(t)
+                              scheduleRestart(400)
+                          }
+                          override fun onPartialResults(p: Bundle?) {}
+                          override fun onEvent(t: Int, p: Bundle?) {}
+                      })
+                  }
+                  val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                      .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                      .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ar-JO")
+                  rec?.startListening(i)
+              }
+
+              // الكلمة السرية «جارفيس» تمنع أي صوت عشوائي (فيديو، ناس تحكي) من تشغيل أوامر
+              private fun onHeard(t: String) {
+                  val needWake = getSharedPreferences("p", MODE_PRIVATE).getBoolean("wake", true)
+                  val m = Regex("جارفيس|جارفس|جارفيز|جاريس|جرفس|jarvis", RegexOption.IGNORE_CASE).find(t)
+                  val cmd = if (m != null) t.substring(m.range.last + 1).trim() else if (needWake) return else t.trim()
+                  if (cmd.isEmpty()) { say("نعم؟ 👂"); return }
+                  if (listOf("وقف الاستماع", "اوقف الاستماع", "أوقف الاستماع", "اسكت").any { cmd.contains(it) }) {
+                      stopAll("وقفت الاستماع ⏹️")
+                      return
+                  }
+                  val reply = JarvisAccess.instance?.handle(cmd) ?: "فعّل خدمة الإمكانية أول"
+                  say("«" + cmd + "» ← " + reply, 5000)
+              }
+
+              override fun onDestroy() {
+                  active = false
+                  h.removeCallbacksAndMessages(null)
+                  rec?.destroy()
+                  runCatching { wm.removeView(root) }
+                  super.onDestroy()
+              }
+          }
+          EOF
+          mkdir -p app/src/main/java/com/example/jarvis
+          cat > app/src/main/java/com/example/jarvis/JarvisAccess.kt <<'EOF'
+          package com.example.jarvis
+
+          import android.accessibilityservice.AccessibilityService
+          import android.accessibilityservice.GestureDescription
+          import android.content.Intent
+          import android.graphics.Path
+          import android.graphics.Rect
+          import android.hardware.camera2.CameraManager
+          import android.media.AudioManager
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.provider.Settings
+          import android.view.accessibility.AccessibilityEvent
+          import android.view.accessibility.AccessibilityNodeInfo
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+
+          class JarvisAccess : AccessibilityService() {
+              override fun onServiceConnected() { instance = this }
+              override fun onAccessibilityEvent(e: AccessibilityEvent?) {}
+              override fun onInterrupt() {}
+              override fun onDestroy() { instance = null; super.onDestroy() }
+
+              private val apps = mapOf(
+                  "يوتيوب" to "youtube", "واتساب" to "whatsapp", "وتساب" to "whatsapp",
+                  "فيسبوك" to "facebook", "فيس بوك" to "facebook", "انستغرام" to "instagram", "انستا" to "instagram",
+                  "تيك توك" to "tiktok", "كروم" to "chrome", "المتصفح" to "chrome", "كاميرا" to "camera",
+                  "الصور" to "photos", "المعرض" to "gallery", "الاعدادات" to "settings", "الخرائط" to "maps",
+                  "خرائط" to "maps", "تلغرام" to "telegram", "تيليجرام" to "telegram", "سناب" to "snapchat",
+                  "نتفلكس" to "netflix", "الساعه" to "clock", "الحاسبه" to "calculator", "الملفات" to "files",
+                  "المتجر" to "play store", "جيميل" to "gmail"
+              )
+
+              private val ordinals = mapOf(
+                  "الاول" to 0, "الاولي" to 0, "الثاني" to 1, "الثانيه" to 1, "الثالث" to 2, "الثالثه" to 2,
+                  "الرابع" to 3, "الخامس" to 4
+              )
+
+              private fun norm(s: String): String = s.lowercase()
+                  .replace(Regex("[\\u064B-\\u0652\\u0640]"), "")
+                  .replace('أ', 'ا').replace('إ', 'ا').replace('آ', 'ا')
+                  .replace('ة', 'ه').replace('ى', 'ي').replace('ؤ', 'و').replace('ئ', 'ي')
+                  .trim()
+
+              fun handle(raw: String): String {
+                  val t = norm(raw)
+                  fun has(vararg w: String) = w.any { t.contains(norm(it)) }
+                  val open = Regex("(?:افتح|شغل|open)\\s+(.+)").find(t)
+                  val click = Regex("(?:اضغط على|اضغط|كبس على|كبس|انقر على|انقر|click|tap)\\s+(.+)").find(t)
+                  return when {
+                      has("كم الساعه") -> "الساعة " + SimpleDateFormat("h:mm a", Locale("ar")).format(Date())
+                      has("الكشاف", "الفلاش", "الضو", "flash") -> {
+                          val on = !has("اطفي", "طفي", "اغلق", "off")
+                          try {
+                              val cm = getSystemService(CAMERA_SERVICE) as CameraManager
+                              cm.setTorchMode(cm.cameraIdList[0], on)
+                              if (on) "شغّلت الكشاف 🔦" else "طفّيت الكشاف"
+                          } catch (e: Exception) { "ما قدرت أتحكم بالكشاف" }
+                      }
+                      has("الصوت", "volume") -> {
+                          val am = getSystemService(AUDIO_SERVICE) as AudioManager
+                          val dir = when {
+                              has("ارفع", "زود", "اعلي", "raise") -> AudioManager.ADJUST_RAISE
+                              has("اكتم", "كتم", "mute") -> AudioManager.ADJUST_MUTE
+                              else -> AudioManager.ADJUST_LOWER
+                          }
+                          am.adjustStreamVolume(AudioManager.STREAM_MUSIC, dir, AudioManager.FLAG_SHOW_UI)
+                          "تمام 🔊"
+                      }
+                      has("ابحث هنا") -> {
+                          val q = raw.substringAfter("هنا").trim()
+                          if (typeText(q, true)) "كتبت «" + q + "»" else "ما لقيت مكان للكتابة"
+                      }
+                      has("ابحث") -> {
+                          val q = (if (raw.contains(" عن ")) raw.substringAfter(" عن ") else raw.substringAfter("ابحث")).trim()
+                          val base = if (has("يوتيوب", "youtube")) "https://www.youtube.com/results?search_query="
+                                     else "https://www.google.com/search?q="
+                          startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(base + Uri.encode(q))).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                          "أبحث عن «" + q + "»"
+                      }
+                      has("اكتب") -> {
+                          val q = raw.substringAfter("اكتب").trim()
+                          if (typeText(q, false)) "كتبت «" + q + "»" else "ما لقيت مكان للكتابة"
+                      }
+                      has("واي فاي", "وايفاي", "wifi") -> { startSettings(Settings.ACTION_WIFI_SETTINGS); "إعدادات الواي فاي" }
+                      has("البلوتوث", "بلوتوث", "bluetooth") -> { startSettings(Settings.ACTION_BLUETOOTH_SETTINGS); "إعدادات البلوتوث" }
+                      has("السطوع", "brightness") -> { startSettings(Settings.ACTION_DISPLAY_SETTINGS); "إعدادات الشاشة" }
+                      has("اتصل") -> {
+                          val num = raw.filter { it.isDigit() }.map { Character.getNumericValue(it) }.joinToString("")
+                          if (num.length >= 3) {
+                              startActivity(Intent(Intent.ACTION_DIAL, Uri.parse("tel:" + num)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                              "فتحت الاتصال بـ " + num
+                          } else "قل الرقم بعد كلمة اتصل"
+                      }
+                      has("الاعدادات السريعه") -> { performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS); "الإعدادات السريعة" }
+                      has("الاشعارات", "notifications") -> { performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS); "الإشعارات" }
+                      open != null -> openTarget(open.groupValues[1])
+                      click != null -> clickTarget(click.groupValues[1])
+                      has("الرئيسيه", "البيت", "هوم", "home") -> { performGlobalAction(GLOBAL_ACTION_HOME); "الرئيسية 🏠" }
+                      has("التطبيقات الاخيره", "المهام", "recent") -> { performGlobalAction(GLOBAL_ACTION_RECENTS); "التطبيقات الأخيرة" }
+                      has("قفل الشاشه", "اقفل الشاشه") -> {
+                          if (Build.VERSION.SDK_INT >= 28) { performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN); "قفلت الشاشة" } else "جوالك ما يدعم هالأمر"
+                      }
+                      has("لقطه شاشه", "screenshot") -> {
+                          if (Build.VERSION.SDK_INT >= 28) { performGlobalAction(GLOBAL_ACTION_TAKE_SCREENSHOT); "لقطة شاشة 📸" } else "جوالك ما يدعم هالأمر"
+                      }
+                      has("ارجع", "رجوع", "back") -> { performGlobalAction(GLOBAL_ACTION_BACK); "رجعت" }
+                      has("كبر", "تكبير", "زوم", "zoom in") -> { pinch(true); "كبّرت 🔍" }
+                      has("صغر", "تصغير", "zoom out") -> { pinch(false); "صغّرت" }
+                      has("التالي", "next") -> { swipeV(0.75f, 0.25f, 200); "التالي ⏭️" }
+                      has("السابق", "previous") -> { swipeV(0.25f, 0.75f, 200); "السابق ⏮️" }
+                      has("اطلع", "فوق", "up") -> { swipeV(0.3f, 0.7f, 350); "لفوق ⬆️" }
+                      has("نزل", "انزل", "تحت", "سكرول", "down") -> { swipeV(0.7f, 0.3f, 350); "لتحت ⬇️" }
+                      else -> "ما فهمت الأمر 🤔 (شوف «قائمة الأوامر» في التطبيق)"
+                  }
+              }
+
+              private fun startSettings(a: String) = startActivity(Intent(a).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+
+              private fun openTarget(target: String): String {
+                  val nth = ordinals.entries.firstOrNull { target.contains(it.key) }?.value
+                  if (nth != null) return if (clickNth(nth)) "فتحت رقم " + (nth + 1) else "ما لقيت عناصر"
+                  if (target.contains("فيديو") || target.contains("video")) return if (clickNth(0)) "فتحت الفيديو ▶️" else "ما لقيت فيديو"
+                  if (launch(target)) return "فتحت " + target
+                  return if (clickText(target)) "كبست على " + target else "ما لقيت «" + target + "»"
+              }
+
+              private fun clickTarget(target: String): String {
+                  val nth = ordinals.entries.firstOrNull { target.contains(it.key) }?.value
+                  if (nth != null) return if (clickNth(nth)) "كبست على رقم " + (nth + 1) else "ما لقيت عناصر"
+                  return if (clickText(target)) "كبست على " + target else "ما لقيت «" + target + "»"
+              }
+
+              private fun launch(target: String): Boolean {
+                  val alias = apps.entries.firstOrNull { target.contains(it.key) }?.value
+                  val wanted = listOfNotNull(alias, target, target.removePrefix("ال")).filter { it.length >= 2 }
+                  val pm = packageManager
+                  val list = pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
+                  val hit = list.firstOrNull { ri ->
+                      val label = norm(ri.loadLabel(pm).toString())
+                      wanted.any { label.contains(it) } || (alias != null && ri.activityInfo.packageName.contains(alias))
+                  } ?: return false
+                  val intent = pm.getLaunchIntentForPackage(hit.activityInfo.packageName) ?: return false
+                  startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                  return true
+              }
+
+              private fun allNodes(n: AccessibilityNodeInfo, out: MutableList<AccessibilityNodeInfo> = mutableListOf()): MutableList<AccessibilityNodeInfo> {
+                  out += n
+                  for (i in 0 until n.childCount) n.getChild(i)?.let { allNodes(it, out) }
+                  return out
+              }
+
+              private fun clickText(q: String): Boolean {
+                  val root = rootInActiveWindow ?: return false
+                  val hit = allNodes(root).firstOrNull {
+                      norm((it.text?.toString() ?: "") + " " + (it.contentDescription?.toString() ?: "")).contains(q)
+                  } ?: return false
+                  var n: AccessibilityNodeInfo? = hit
+                  while (n != null && !n.isClickable) n = n.parent
+                  return n?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true
+              }
+
+              // يكبس على العنصر رقم k من العناصر الكبيرة القابلة للضغط (مثل بطاقات الفيديو)، من فوق لتحت
+              private fun clickNth(k: Int): Boolean {
+                  val root = rootInActiveWindow ?: return false
+                  val d = resources.displayMetrics
+                  val items = allNodes(root).filter { it.isClickable && it.isVisibleToUser }
+                      .map { it to Rect().also { r -> it.getBoundsInScreen(r) } }
+                      .filter { (_, r) -> r.width() > d.widthPixels * 0.4 && r.height() > 150 }
+                      .sortedBy { (_, r) -> r.top }
+                  val hit = items.getOrNull(k)?.first ?: return false
+                  return hit.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+              }
+
+              private fun typeText(s: String, enter: Boolean): Boolean {
+                  val root = rootInActiveWindow ?: return false
+                  val f = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                      ?: allNodes(root).firstOrNull { it.isEditable } ?: return false
+                  val args = Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, s) }
+                  val ok = f.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                  if (ok && enter && Build.VERSION.SDK_INT >= 30) {
+                      Handler(Looper.getMainLooper()).postDelayed({
+                          f.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+                      }, 400)
+                  }
+                  return ok
+              }
+
+              private fun swipeV(fromY: Float, toY: Float, dur: Long) {
+                  val d = resources.displayMetrics
+                  val x = d.widthPixels / 2f
+                  val p = Path().apply { moveTo(x, d.heightPixels * fromY); lineTo(x, d.heightPixels * toY) }
+                  dispatchGesture(GestureDescription.Builder()
+                      .addStroke(GestureDescription.StrokeDescription(p, 0, dur)).build(), null, null)
+              }
+
+              private fun pinch(zoomIn: Boolean) {
+                  val d = resources.displayMetrics
+                  val cx = d.widthPixels / 2f
+                  val cy = d.heightPixels / 2f
+                  val near = 60f
+                  val far = d.widthPixels * 0.35f
+                  val s = if (zoomIn) near else far
+                  val e = if (zoomIn) far else near
+                  val p1 = Path().apply { moveTo(cx - s, cy); lineTo(cx - e, cy) }
+                  val p2 = Path().apply { moveTo(cx + s, cy); lineTo(cx + e, cy) }
+                  dispatchGesture(GestureDescription.Builder()
+                      .addStroke(GestureDescription.StrokeDescription(p1, 0, 400))
+                      .addStroke(GestureDescription.StrokeDescription(p2, 0, 400)).build(), null, null)
+              }
+
+              companion object { var instance: JarvisAccess? = null }
+          }
+          EOF
+      - run: gradle assembleDebug
+        working-directory: jarvis
+      - uses: actions/upload-artifact@v4
+        with: { name: Jarvis-apk-v2, path: jarvis/app/build/outputs/apk/debug/app-debug.apk }
